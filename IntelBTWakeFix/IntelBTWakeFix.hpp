@@ -3,7 +3,8 @@
 //  IntelBTWakeFix
 //
 //  Makes bluetoothd wait for an Intel USB Bluetooth controller that is
-//  re-enumerating after a wake. See IntelBTWakeFix.cpp for how and why.
+//  re-enumerating after a wake, and restarts a bluetoothd that got stuck because
+//  of it. See IntelBTWakeFix.cpp for how and why.
 //
 //  Copyright (c) 2026 brkbrlz16. MIT License, see LICENSE.
 //
@@ -38,6 +39,8 @@ private:
         uint32_t recent[kRecentWaits];  // ring buffer, entry n at n % kRecentWaits
         uint32_t finished;              // waits written to recent
         const char *lastResult;
+        uint32_t restarts;              // bluetoothd processes restarted
+        const char *lastRestart;        // what was decided when the controller was last back
     };
 
     // Both serialise short, non-blocking sections. Order: publishLock, then
@@ -55,7 +58,12 @@ private:
     bool waiting;                   // this object holds one busy count
     uint64_t waitStart;
     uint64_t waitDeadline;
+    bool dropped;                   // a controller disappeared and none has been back since
+    int userPid;                    // the bluetoothd that was using it then, 0 if none
+    uint64_t restartSleepNs;        // total time asleep at the last restart
     Stats stats;
+
+    bool restartAllowed;            // set once in start()
 
     static bool deviceGone(void *target, void *ref, IOService *service, IONotifier *notifier);
     static bool deviceBack(void *target, void *ref, IOService *service, IONotifier *notifier);
@@ -66,6 +74,8 @@ private:
     void beginWait();
     void endWait(EndReason reason);
     void armTimerLocked();
+    void noteUser(IOService *device);
+    void restartStuckUser();
     void stopAccepting();
     void removeNotifiers();
     void publish();

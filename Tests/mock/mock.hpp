@@ -7,6 +7,8 @@
 //      -1 when the count is already 0. The mock records that as an error.
 //    - A notifier's remove() waits for handlers running in other threads.
 //    - Handlers run without an arbitration lock, but with the caller's gate held.
+//    - Asking whether a service is open takes its arbitration lock.
+//    - proc_find() fails for a process that has quit; its reference pins the pid.
 //    - thread_call_enter_delayed() returns true if the call was already pending;
 //      thread_call_cancel() doesn't wait for a running call.
 //
@@ -46,7 +48,7 @@ namespace mock {
 constexpr uint64_t kSpeed = 100;
 inline std::atomic<int> errors {0};
 inline std::atomic<int> liveObjects {0}, liveLocks {0}, liveCalls {0};
-inline std::atomic<bool> bootArgOff {false};
+inline std::atomic<bool> bootArgOff {false}, bootArgNoKill {false};
 inline std::atomic<int> failAlloc {-1};     // the n-th allocation from now on fails
 inline bool allocFails() { int v = failAlloc.load(); return v >= 0 && failAlloc.fetch_sub(1) == 0; }
 inline void error(const char *what) { errors++; fprintf(stderr, "    ERROR: %s\n", what); }
@@ -70,6 +72,8 @@ inline void yield() {
 inline uint64_t mach_absolute_time() {
     return (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() * mock::kSpeed;
 }
+namespace mock { inline std::atomic<uint64_t> asleep {0}; }      // total sleep; the machine never really sleeps here
+inline uint64_t mach_continuous_time() { return mach_absolute_time() + mock::asleep; }
 inline void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = a; }
 enum { kSecondScale = 1000000000 };
 inline void clock_interval_to_deadline(uint32_t i, uint32_t scale, uint64_t *d) { *d = mach_absolute_time() + (uint64_t)i * scale; }
@@ -111,7 +115,7 @@ public:
     int refCount() const { return refs; }
 };
 class OSNumber : public OSObject { uint64_t v; public: explicit OSNumber(uint64_t n) : v(n) {} uint32_t unsigned32BitValue() const { return (uint32_t)v; } };
-class OSString : public OSObject {};
+class OSString : public OSObject { std::string v; public: explicit OSString(const std::string &t) : v(t) {} const char *getCStringNoCopy() const { return v.c_str(); } };
 class OSDictionary : public OSObject { public: std::string cls; };
 class OSSymbol {};
 inline OSSymbol matchedSym, terminatedSym;
@@ -170,9 +174,50 @@ inline boolean_t thread_call_free(thread_call_t c) {
     if (c->pending) { mock::error("timer freed while armed"); return false; }
     mock::calls.remove(c); mock::liveCalls--; delete c; return true;
 }
-inline bool PE_parse_boot_argn(const char *n, void *, int) { return !strcmp(n, "-ibtwakeoff") && mock::bootArgOff; }
+inline bool PE_parse_boot_argn(const char *n, void *, int) { return (!strcmp(n, "-ibtwakeoff") && mock::bootArgOff) || (!strcmp(n, "-ibtwakenokill") && mock::bootArgNoKill); }
+
+// --- processes -------------------------------------------------------------
+struct Proc { std::string name; bool exiting = false; int refs = 0; };
+typedef Proc *proc_t;
+namespace mock {
+inline std::mutex procLock;
+inline std::map<int, Proc *> procs;
+inline std::vector<int> killed;
+inline std::atomic<int> procRefs {0};
+inline void (*onKill)(int pid) = nullptr;       // stands in for launchd
+inline int spawn(int pid, const char *name) { std::lock_guard<std::mutex> g(procLock); procs[pid] = new Proc {name}; return pid; }
+inline void quit(int pid) { std::lock_guard<std::mutex> g(procLock); auto i = procs.find(pid); if (i == procs.end()) return; if (i->second->refs) i->second->exiting = true; else { delete i->second; procs.erase(i); } }
+inline void clearProcs() { std::lock_guard<std::mutex> g(procLock); for (auto &p : procs) delete p.second; procs.clear(); killed.clear(); onKill = nullptr; }
+inline void noLocks(const char *what) { if (!held.empty()) error(what); }
+}
+inline proc_t proc_find(int pid) {
+    mock::noLocks("proc_find with a driver lock held");
+    std::lock_guard<std::mutex> g(mock::procLock); auto i = mock::procs.find(pid);
+    if (i == mock::procs.end()) return nullptr;
+    i->second->refs++; mock::procRefs++; return i->second;
+}
+inline void proc_rele(proc_t p) { std::lock_guard<std::mutex> g(mock::procLock); if (p->refs-- <= 0) mock::error("process released too often"); mock::procRefs--; }
+inline int proc_exiting(proc_t p) { std::lock_guard<std::mutex> g(mock::procLock); return p->exiting; }
+inline void proc_name(int pid, char *buf, int size) { std::lock_guard<std::mutex> g(mock::procLock); auto i = mock::procs.find(pid); snprintf(buf, size, "%s", i == mock::procs.end() ? "" : i->second->name.c_str()); }
+inline void proc_signal(int pid, int sig) {
+    mock::noLocks("proc_signal with a driver lock held");
+    void (*hook)(int);
+    {
+        std::lock_guard<std::mutex> g(mock::procLock);
+        auto i = mock::procs.find(pid);
+        if (i == mock::procs.end() || i->second->name != "bluetoothd") mock::error("signal sent to the wrong process");
+        else i->second->exiting = true;
+        if (sig != 9) mock::error("unexpected signal");
+        mock::killed.push_back(pid); hook = mock::onKill;
+    }
+    if (hook) hook(pid);
+}
 
 // --- services --------------------------------------------------------------
+class IORegistryPlane {};
+inline IORegistryPlane servicePlane;
+inline const IORegistryPlane *gIOServicePlane = &servicePlane;
+enum { kIORegistryIterateRecursively = 1 };
 class IOService;
 class IONotifier;
 namespace mock { inline void (*afterBusy)(IOService *, SInt32) = nullptr; }   // lets a test pause a thread there
@@ -223,11 +268,24 @@ public:
     std::condition_variable_any quiet;
     std::string cls = "IOService";
     std::map<std::string, uint32_t> numbers;
+    std::string creator;                        // IOUserClientCreator
+    std::vector<IOService *> children;
+    IOService *owner = nullptr;                 // who has it open
     std::mutex propLock; std::map<std::string, std::string> props;
 
     virtual bool start(IOService *) { return true; }
     virtual void stop(IOService *) {}
-    OSObject *copyProperty(const char *k) { auto i = numbers.find(k); return i == numbers.end() ? nullptr : new OSNumber(i->second); }
+    ~IOService() override { for (auto *c : children) c->release(); }
+    IOService *add(IOService *c) { c->parent = this; children.push_back(c); return c; }
+    IOService *getProvider() const { return parent; }
+    const void *metaCast(const char *c) const { return cls == c ? this : nullptr; }
+    bool isOpen(const IOService *who) {
+        mock::noLocks("isOpen with a driver lock held");
+        std::lock_guard<std::recursive_mutex> g(arbitration); return owner == who;
+    }
+    OSObject *copyProperty(const char *k) {
+        if (!strcmp(k, "IOUserClientCreator")) return creator.empty() ? nullptr : new OSString(creator);
+        auto i = numbers.find(k); return i == numbers.end() ? nullptr : new OSNumber(i->second); }
     bool setProperty(const char *k, const char *v) { std::lock_guard<std::mutex> g(propLock); props[k] = v; return true; }
     bool setProperty(const char *k, unsigned long long v, unsigned) { return setProperty(k, std::to_string(v).c_str()); }
     std::string prop(const char *k) { std::lock_guard<std::mutex> g(propLock); return props[k]; }
@@ -270,6 +328,24 @@ public:
         for (auto *s : existing) { n->invoke([&] { h(target, nullptr, s, n); }); s->release(); }
         return n;
     }
+};
+class OSOrderedSet : public OSObject {
+public:
+    std::vector<IOService *> v;
+    ~OSOrderedSet() override { for (auto *s : v) s->release(); }
+    OSObject *getObject(unsigned i) const { return i < v.size() ? v[i] : nullptr; }
+    bool containsObject(const OSObject *o) const { for (auto *s : v) if (s == o) return true; return false; }
+};
+class IORegistryIterator : public OSObject {
+    IOService *root = nullptr;
+    static void walk(IOService *s, OSOrderedSet *out) { for (auto *c : s->children) { c->retain(); out->v.push_back(c); walk(c, out); } }
+public:
+    static IORegistryIterator *iterateOver(IOService *s, const IORegistryPlane *, unsigned) {
+        mock::noLocks("registry walk with a driver lock held");
+        if (mock::allocFails()) return nullptr;
+        auto *i = new IORegistryIterator; i->root = s; return i;
+    }
+    OSOrderedSet *iterateAll() { if (mock::allocFails()) return nullptr; auto *o = new OSOrderedSet; walk(root, o); return o; }
 };
 inline IONotifier *registerPrioritySleepWakeInterest(IOServiceInterestHandler h, void *target) {
     if (mock::allocFails()) return nullptr;
