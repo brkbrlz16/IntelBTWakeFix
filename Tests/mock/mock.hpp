@@ -10,7 +10,8 @@
 //    - Asking whether a service is open takes its arbitration lock.
 //    - proc_find() fails for a process that has quit; its reference pins the pid.
 //    - "First published" comes before the drivers start, "matched" after.
-//    - reset() must not be called from a handler, which can run in the port's work loop.
+//    - reset() must not be called from a handler, which can run in the port's work loop,
+//      and is refused while IOKit is still busy with the device.
 //    - thread_call_enter_delayed() returns true if the call was already pending;
 //      thread_call_cancel() doesn't wait for a running call.
 //
@@ -41,7 +42,7 @@ typedef int IOReturn;
 typedef size_t vm_size_t;
 typedef uint32_t IOOptionBits;
 typedef bool boolean_t;
-enum : IOReturn { kIOReturnSuccess = 0, kIOReturnUnsupported = (int)0xe00002c7, kIOReturnNotOpen = (int)0xe00002cd,
+enum : IOReturn { kIOReturnSuccess = 0, kIOReturnUnsupported = (int)0xe00002c7, kIOReturnNotOpen = (int)0xe00002cd, kIOReturnNotReady = (int)0xe00002d8, kIOReturnTimeout = (int)0xe00002d6,
                 kIOReturnAborted = (int)0xe00002eb, kIOReturnNotResponding = (int)0xe00002ed };
 enum : UInt32 {
     kIOMessageSystemWillSleep = 0xe0000280, kIOMessageSystemWillPowerOff = 0xe0000250,
@@ -84,6 +85,11 @@ inline void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = a; }
 enum { kSecondScale = 1000000000 };
 inline void clock_interval_to_deadline(uint32_t i, uint32_t scale, uint64_t *d) { *d = mach_absolute_time() + (uint64_t)i * scale; }
 inline void IOLog(const char *, ...) {}
+inline void IOSleep(unsigned ms) {
+    if (!mock::held.empty()) mock::error("IOSleep with a driver lock held");
+    if (mock::inHandler) mock::error("IOSleep in a notification handler");
+    std::this_thread::sleep_for(std::chrono::nanoseconds((uint64_t)ms * 1000000 / mock::kSpeed));
+}
 
 // --- locks -----------------------------------------------------------------
 struct IOLock { std::mutex m; };
@@ -298,9 +304,9 @@ public:
     IOService *add(IOService *c) { c->parent = this; children.push_back(c); return c; }
     IOService *getProvider() const { return parent; }
     const void *metaCast(const char *c) const { return cls == c ? this : nullptr; }
-    bool isOpen(const IOService *who) {
+    bool isOpen(const IOService *who = nullptr) {
         mock::noLocks("isOpen with a driver lock held");
-        std::lock_guard<std::recursive_mutex> g(arbitration); return owner == who;
+        std::lock_guard<std::recursive_mutex> g(arbitration); return who ? owner == who : owner != nullptr;
     }
     OSObject *copyProperty(const char *k) {
         if (!strcmp(k, "IOUserClientCreator")) return creator.empty() ? nullptr : new OSString(creator);
@@ -329,9 +335,17 @@ public:
         if (mock::afterBusy) mock::afterBusy(this, asked);
         mock::yield();
     }
+    uint32_t getBusyState() { return busyState(); }
+    uint32_t power = 2; uint32_t getPowerState() { return power; }
+    IOReturn waitQuiet(uint64_t ns) {
+        mock::noLocks("waitQuiet with a driver lock held");
+        if (mock::inHandler) mock::error("waitQuiet in a notification handler");
+        if (ns >= 41000000000ull) mock::error("waitQuiet without a sensible limit");
+        return quietWithin(ns / 1000000) ? kIOReturnSuccess : kIOReturnTimeout;
+    }
     uint32_t busyState() { std::lock_guard<std::recursive_mutex> g(arbitration); return busy; }
     // IOKitWaitQuiet() on the root; ms of kernel time
-    bool waitQuiet(uint64_t ms) {
+    bool quietWithin(uint64_t ms) {
         std::unique_lock<std::recursive_mutex> g(arbitration);
         return quiet.wait_for(g, std::chrono::nanoseconds(ms * 1000000 / mock::kSpeed), [this] { return busy == 0; });
     }
@@ -362,6 +376,7 @@ public:
         mock::noLocks("reset with a driver lock held");
         if (mock::inHandler) mock::error("reset from a notification handler");
         resets++; mock::yield();
+        if (busyState()) return kIOReturnNotReady;     // what the real one is suspected to do
         return onReset ? onReset() : kIOReturnNotResponding;
     }
 };

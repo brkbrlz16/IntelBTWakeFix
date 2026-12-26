@@ -40,10 +40,11 @@
 //  sleeps are fine.
 //
 //    7. Off unless -ibtreenum is set: if the drivers of the controller took
-//       kFreshLoadMs or longer to start, the firmware was loaded just now. The device
-//       is then reset once, which makes macOS detect it again. At most once per boot,
-//       whether it works or not. The wait of step 1 begins before that, so bluetoothd
-//       keeps waiting until the controller is back.
+//       kFreshLoadMs or longer to start, the firmware was loaded just now. As soon as
+//       IOKit is done with the device, it is reset once, which makes macOS detect it
+//       again. If the USB family refuses that, it is asked one more time and then never
+//       again until the next boot. The wait of step 1 begins before all this, so
+//       bluetoothd keeps waiting until the controller is back.
 //
 //  Nothing is polled or patched, and no other driver is touched. Without -ibtreenum
 //  the USB device is only looked at: registry properties and the open state.
@@ -67,8 +68,10 @@
 //      has to wait for the timer. The same holds for the reset thread.
 //    - Step 7 resets the device in a thread of its own, with no lock held and outside
 //      every notification handler. IOUSBHostDevice::reset() may block, and must not be
-//      called from the port's work loop. The time limit of the wait runs in another
-//      thread, so it also holds if reset() should never return.
+//      called from the port's work loop. That thread also waits for the device to be
+//      quiet, for a limited time. Nothing of this driver ever waits for that thread,
+//      and the time limit of the wait runs in another one, so it also holds if reset()
+//      should never return.
 //
 //  Boot-args:
 //    -ibtwakeoff     do nothing at all (safety switch)
@@ -100,7 +103,7 @@
 #define super IOService
 OSDefineMetaClassAndStructors(IntelBTWakeFix, IOService)
 
-static const char *const kVersion = "0.3.0";
+static const char *const kVersion = "0.3.1";
 
 static constexpr uint32_t kMaxWaitSeconds      = 5;
 static constexpr uint32_t kVendorIntel         = 0x8087;
@@ -109,6 +112,10 @@ static constexpr uint64_t kMinSleepNs          = 500000000ULL;  // a sleep, not 
 
 // Measured with an AX210: 1247 ms with a firmware load, 12 to 56 ms without.
 static constexpr uint32_t kFreshLoadMs         = 500;
+// Together well below kMaxWaitSeconds, so that bluetoothd is held back all the time.
+static constexpr uint64_t kQuietLimitNs        = 2000000000ULL;
+static constexpr unsigned kSettleMs            = 250;
+static constexpr unsigned kSecondTryMs         = 2000;
 static constexpr uint8_t  kRemoteWakeBit       = 0x20;  // bmAttributes, USB 2.0 table 9-10
 
 static const char *const kDaemon = "bluetoothd";
@@ -487,7 +494,7 @@ void IntelBTWakeFix::endWait(EndReason reason)
             stats.lastResult = "ended by stop";
             break;
         case kNoReset:
-            stats.cancelled++;
+            stats.noReset++;
             stats.lastResult = "ended, no reset";
             break;
     }
@@ -625,54 +632,104 @@ void IntelBTWakeFix::deviceReady(IOService *device)
     publish();
 }
 
+// Why the controller must not be reset right now, or nullptr.
+const char *IntelBTWakeFix::resetObstacle(IOService *device)
+{
+    IOLockLock(stateLock);
+    bool shuttingDown = !accepting;
+    bool holding = waiting;
+    IOLockUnlock(stateLock);
+
+    if (shuttingDown)
+        return "skipped: shutting down";
+    if (device->isInactive())
+        return "skipped: controller is gone";
+    // bluetoothd isn't held back any more, and can open the controller at any time.
+    if (!holding)
+        return "skipped: took too long";
+    if (daemonUsing(device))
+        return "skipped: bluetoothd already uses the controller";
+    return nullptr;
+}
+
+// Calls reset() once and notes the circumstances.
+IOReturn IntelBTWakeFix::tryReset(IOUSBHostDevice *device, uint64_t since)
+{
+    Try t;
+    t.ms = elapsedMs(since, mach_absolute_time());
+    t.busy = device->getBusyState();
+    t.power = device->getPowerState();
+    t.open = device->isOpen();
+
+    // Before the call, because the controller can be back before it returns.
+    IOLockLock(stateLock);
+    resetRunning = true;
+    IOLockUnlock(stateLock);
+
+    t.result = device->reset();
+
+    IOLockLock(stateLock);
+    if (t.result != kIOReturnSuccess)
+        resetRunning = false;
+    if (stats.tryCount < kMaxTries)
+        stats.tries[stats.tryCount++] = t;
+    IOLockUnlock(stateLock);
+    return t.result;
+}
+
 // In a thread of its own.
 void IntelBTWakeFix::resetDevice()
 {
+    uint64_t since = mach_absolute_time();
     IOLockLock(stateLock);
     IOService *device = resetTarget;
     resetTarget = nullptr;
-    bool run = accepting;
     IOLockUnlock(stateLock);
     if (!device)
         return;
 
+    // IOKit still counts the device as busy while it reports that the drivers have
+    // started. Asked at that moment, the USB family answered kIOReturnNotReady. So let
+    // IOKit finish: it wakes this thread, nothing is polled. The pause is for whatever
+    // the USB port still does after that.
+    device->waitQuiet(kQuietLimitNs);
+    IOSleep(kSettleMs);
+
     IOReturn result = kIOReturnAborted;
     bool opened = false;
-    const char *outcome;
     IOUSBHostDevice *usb = OSDynamicCast(IOUSBHostDevice, device);
-    if (!run) {
-        outcome = "skipped: shutting down";
-    } else if (!usb) {
-        outcome = "skipped: not a USB device";
-    } else if (device->isInactive()) {
-        outcome = "skipped: controller is gone";
-    } else if (daemonUsing(device)) {
-        outcome = "skipped: bluetoothd already uses the controller";
-    } else {
-        // Before the call, because the controller can be back before it returns.
-        IOLockLock(stateLock);
-        resetRunning = true;
-        IOLockUnlock(stateLock);
-
-        result = usb->reset();
-        if (result == kIOReturnNotOpen && usb->open(this)) {
-            opened = true;
-            result = usb->reset();
-            // The old device can't go away while somebody has it open.
-            if (usb->isOpen(this))
-                usb->close(this);
-        }
+    const char *outcome = usb ? resetObstacle(device) : "skipped: not a USB device";
+    if (!outcome) {
+        result = tryReset(usb, since);
         outcome = result == kIOReturnSuccess ? "done" : "failed";
+
+        // Refused, so nothing has been reset. One more try, with the device open.
+        if (result == kIOReturnNotReady || result == kIOReturnNotOpen) {
+            const char *obstacle = nullptr;
+            if (result == kIOReturnNotReady) {
+                IOSleep(kSecondTryMs);
+                obstacle = resetObstacle(device);
+            }
+            if (obstacle) {
+                outcome = obstacle;
+            } else if (!usb->open(this)) {
+                outcome = "failed: something else has the device open";
+            } else {
+                opened = true;
+                result = tryReset(usb, since);
+                outcome = result == kIOReturnSuccess ? "done" : "failed";
+                // The old device can't go away while somebody has it open.
+                if (usb->isOpen(this))
+                    usb->close(this);
+            }
+        }
     }
 
     bool done = result == kIOReturnSuccess;
     IOLockLock(stateLock);
     if (done)
         stats.reenums++;
-    else
-        resetRunning = false;
     stats.reenum = outcome;
-    stats.resetResult = result;
     stats.resetOpened = opened;
     IOLockUnlock(stateLock);
 
@@ -715,6 +772,7 @@ void IntelBTWakeFix::publish()
     setProperty("EndedControllerBack", s.deviceBack, 32);
     setProperty("EndedTimeLimit", s.timedOut, 32);
     setProperty("EndedShutdown", s.cancelled, 32);
+    setProperty("EndedNoReset", s.noReset, 32);
     setProperty("LastWaitMs", s.lastMs, 32);
     setProperty("LongestWaitMs", s.longestMs, 32);
     setProperty("RecentWaitsMs", recent);
@@ -729,10 +787,17 @@ void IntelBTWakeFix::publish()
         setProperty("LoadMs", "unknown");
     setProperty("Reenum", s.reenum);
     if (s.wakeBefore >= 0 || s.loadBeforeMs) {
-        char result[16];
-        snprintf(result, sizeof(result), "0x%08x", static_cast<uint32_t>(s.resetResult));
+        // For example "262 ms: 0xe00002d8, busy 0, open no, power 2"
+        static const char *const kTry[kMaxTries] = {"ReenumTry1", "ReenumTry2"};
+        for (uint32_t i = 0; i < kMaxTries; i++) {
+            char text[80] = "none";
+            const Try &t = s.tries[i];
+            if (i < s.tryCount)
+                snprintf(text, sizeof(text), "%u ms: 0x%08x, busy %u, open %s, power %u", t.ms,
+                         static_cast<uint32_t>(t.result), t.busy, t.open ? "yes" : "no", t.power);
+            setProperty(kTry[i], text);
+        }
         setProperty("ReenumCount", s.reenums, 32);
-        setProperty("ReenumResult", result);
         setProperty("ReenumOpenedDevice", s.resetOpened ? "yes" : "no");
         setProperty("ReenumControllerBack", s.backAfterReset ? "yes" : "no");
         setProperty("ReenumLoadMsBefore", s.loadBeforeMs, 32);

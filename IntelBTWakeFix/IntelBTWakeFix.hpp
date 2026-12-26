@@ -16,6 +16,8 @@
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
 
+class IOUSBHostDevice;
+
 class IntelBTWakeFix : public IOService {
     OSDeclareDefaultStructors(IntelBTWakeFix)
 
@@ -28,12 +30,23 @@ private:
     enum EndReason { kDeviceBack, kTimeout, kShutdown, kStopped, kNoReset };
 
     static constexpr unsigned kRecentWaits = 8;
+    static constexpr unsigned kMaxTries    = 2;
+
+    // One call of reset(), and what the device looked like right before it
+    struct Try {
+        uint32_t ms;                // since the drivers had started
+        uint32_t busy;              // IOKit's busy count of the device
+        uint32_t power;             // 0 off, 1 suspended, 2 on
+        bool open;                  // by anyone
+        IOReturn result;
+    };
 
     struct Stats {
         uint32_t waits;             // waits started
         uint32_t deviceBack;        // ended because the controller was back
         uint32_t timedOut;          // ended by the time limit
         uint32_t cancelled;         // ended by shutdown or by stop()
+        uint32_t noReset;           // ended because the controller was not reset after all
         uint32_t lastMs;
         uint32_t longestMs;
         uint32_t recent[kRecentWaits];  // ring buffer, entry n at n % kRecentWaits
@@ -46,7 +59,8 @@ private:
         uint32_t loadMs;                // how long the drivers took to start, last time
         uint32_t reenums;               // successful resets, 0 or 1
         const char *reenum;             // what was decided about the reset
-        IOReturn resetResult;           // what reset() returned
+        uint32_t tryCount;
+        Try tries[kMaxTries];
         bool resetOpened;               // the device had to be opened for it
         bool backAfterReset;
         uint32_t loadBeforeMs;
@@ -103,6 +117,8 @@ private:
     void restartStuckUser();
     void deviceReady(IOService *device);
     void resetDevice();
+    const char *resetObstacle(IOService *device);
+    IOReturn tryReset(IOUSBHostDevice *device, uint64_t since);
     void stopAccepting();
     void removeNotifiers();
     void publish();

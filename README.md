@@ -76,13 +76,14 @@ The position in the list doesn't matter. You still need IntelBluetoothFirmware.
 
 On the test laptop, a Bluetooth mouse can't end the first sleep after a boot, but it can end every later one. On a normal boot, macOS detects the controller before its firmware is loaded. Every wake detects it again, with the firmware already running, and from then on the mouse works.
 
-With `-ibtreenum` the kext does that second detection right away:
+With `-ibtreenum` the kext does that second detection shortly after the firmware load:
 
 - **When:** the firmware loaded, and the controller's drivers took 500 ms or longer to start. On the test laptop that is about 1250 ms with a firmware load and 12 to 56 ms without.
-- **What:** one USB reset of the controller, before `bluetoothd` uses it. `bluetoothd` waits in the meantime, for 5 seconds at most.
-- **Limits:** at most once per boot, even if it fails. It is skipped if `bluetoothd` already uses the controller, or during a shutdown.
+- **What:** one USB reset of the controller, as soon as macOS is done setting it up and before `bluetoothd` uses it. `bluetoothd` waits in the meantime, for 5 seconds at most.
+- **If macOS refuses the reset as "not ready":** one second try, 2 seconds later, with the USB device opened for a moment.
+- **Limits:** at most one reset per boot, and never more than two tries. It is skipped if `bluetoothd` already uses the controller, or during a shutdown.
 
-**Not proven yet:** whether this is enough to make the mouse work. If the controller doesn't come back after the reset, Bluetooth is gone until you restart without the boot-arg.
+**Not proven yet:** whether this is enough to make the mouse work. In the first test, with version 0.3.0, macOS refused the reset, probably because it came too early. If the controller doesn't come back after the reset, Bluetooth is gone until you restart without the boot-arg.
 
 ## Check it
 
@@ -95,20 +96,22 @@ ioreg -rc IntelBTWakeFix -d1 -w0 | grep -E '"(Version|Waits|Ended|LastWait|Longe
 | `Waits` | how often the controller disappeared and a wait began |
 | `EndedControllerBack` | waits that ended because the controller was back: the good case |
 | `EndedTimeLimit` | waits that ran into the 5 s limit |
-| `EndedShutdown` | waits cut short by a shutdown or restart, or because no reset took place |
+| `EndedShutdown` | waits cut short by a shutdown or restart |
+| `EndedNoReset` | waits that ended because the reset of `-ibtreenum` failed or was skipped |
 | `LastWaitMs`, `LongestWaitMs` | length of the last and the longest wait, in milliseconds |
 | `RecentWaitsMs` | the last eight, newest first |
 | `LastResult` | how the last wait ended |
 | `Restarts` | how often a stuck `bluetoothd` was restarted |
 | `LastRestartCheck` | what was decided when the controller was last back: `restarted`, `not needed: …`, `skipped: …` or `off` |
 | `LoadMs` | how long the controller's drivers took to start, last time; `unknown` if the controller was there before the kext |
-| `Reenum` | what was decided for `-ibtreenum`: `done`, `failed`, `not needed: …`, `skipped: …` or `off` |
+| `Reenum` | what was decided for `-ibtreenum`: `done`, `failed`, `not needed: …`, `skipped: …` or `off`; `started` while it is under way |
 
-Once a reset was tried, these are there too:
+Once a reset was planned, these are there too:
 
 | Key | Meaning |
 |---|---|
-| `ReenumCount`, `ReenumResult` | `1` and `0x00000000` if the reset worked |
+| `ReenumCount` | `1` if the reset worked |
+| `ReenumTry1`, `ReenumTry2` | for each try: the time since the drivers had started, macOS's answer (`0x00000000` is success, `0xe00002d8` is "not ready"), and the state of the USB device right before it: IOKit's busy count, whether it was open, and its power state (0 off, 1 asleep, 2 on) |
 | `ReenumOpenedDevice` | whether the kext had to open the USB device for it |
 | `ReenumControllerBack` | whether the controller came back |
 | `ReenumLoadMsBefore`, `ReenumLoadMsAfter` | `LoadMs` of both detections; a high second value means that the firmware was lost and loaded again |
