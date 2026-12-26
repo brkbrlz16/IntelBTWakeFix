@@ -1,8 +1,8 @@
 # IntelBTWakeFix
 
-A small kext for hackintoshes with **Intel USB Bluetooth** where Bluetooth takes **15 seconds or much longer to come back after sleep**. No Lilu needed.
+A small kext for hackintoshes with **Intel USB Bluetooth** where Bluetooth takes **15 seconds or much longer to come back after sleep**. It also lets a Bluetooth mouse end the **first sleep after a boot**, not only later ones. No Lilu needed.
 
-> **Tested on one laptop so far:** Huawei MateBook 16 (Ryzen 7 5800H) with an Intel AX210, macOS Tahoe 26.7.1, S3 sleep. Bluetooth came back in 0.7 to 1.3 seconds on 25 of 25 wakes, see [Tested](#tested). Reports from other machines are welcome.
+> **Tested on one laptop so far:** Huawei MateBook 16 (Ryzen 7 5800H) with an Intel AX210, macOS Tahoe 26.7.1, S3 sleep. Bluetooth came back in 0.7 to 1.3 seconds on 25 of 25 wakes, and the mouse can now end the first sleep too, see [Tested](#tested). Reports from other machines are welcome.
 
 ## Do you have this problem?
 
@@ -15,6 +15,8 @@ log show --last 10m --style compact --predicate 'process == "bluetoothd" AND (ev
 If you see `FindTransportType -- UART Transport` and, about 15 seconds later, `port failed to appear after 15 seconds`, this is it. It happens when Bluetooth was left on during sleep.
 
 There is a second form without those lines, and it was the more common one in our test: Bluetooth shows as on after the wake, but no device works for half a minute or so.
+
+**Mouse and the first sleep:** a Bluetooth mouse can't end the first sleep after a boot, but it can end every later one. That happened on the test laptop on every normal boot.
 
 ## Cause
 
@@ -32,6 +34,11 @@ On some laptops the USB ports lose power during S3 sleep. On wake, the Bluetooth
 
 BlueToolFixup's `-btlfxboardid` doesn't help here: `bluetoothd` then picks USB, but still expects Apple's own controller, and waited 17 s in our test.
 
+**The mouse can't end the first sleep**
+
+1. On a normal boot, macOS detects the controller before its firmware is loaded. In that state, the controller sent no wake signal during the first sleep.
+2. Every wake detects the controller again, with the firmware already running. From then on, the mouse works.
+
 ## What it does
 
 Before `bluetoothd` looks for a controller, it waits until nothing in IOKit's device tree is busy. IntelBTWakeFix uses exactly that:
@@ -46,7 +53,14 @@ For a `bluetoothd` that gets stuck:
 - If that same process still runs when the controller is back, the kext force-quits it (like `sudo pkill -9 bluetoothd`). macOS starts a new one at once, and that one finds the controller.
 - It checks the process ID and name first, and does this **at most once between two sleeps**, so it can't become a loop.
 
-It works with IOKit's own notifications. It polls nothing, patches nothing and doesn't touch other kexts. Unless you add `-ibtreenum`, it only looks at the USB device and never opens or resets it.
+For the first sleep after a boot, the kext makes macOS detect the controller a second time:
+
+- **When:** the firmware loaded, and the controller's drivers took 500 ms or longer to start. On the test laptop that is about 1250 ms with a firmware load and 12 to 56 ms without.
+- **What:** as soon as macOS is done setting up the controller and before `bluetoothd` uses it, the kext opens the USB device for a moment and resets it. `bluetoothd` waits in the meantime, for 5 seconds at most.
+- **If macOS refuses the reset:** one second try, 2 seconds later.
+- **Limits:** at most one reset per boot, and never more than two tries. It is skipped if `bluetoothd` already uses the controller, or during a shutdown.
+
+It works with IOKit's own notifications. It polls nothing, patches nothing and doesn't touch other kexts.
 
 **Side effect:** anything else that waits for the device tree to settle also waits, for 5 seconds at most. That includes the moment you unplug an Intel USB Bluetooth dongle.
 
@@ -70,20 +84,9 @@ The position in the list doesn't matter. You still need IntelBluetoothFirmware.
 |---|---|
 | `-ibtwakeoff` | turns the kext off completely |
 | `-ibtwakenokill` | never restarts `bluetoothd`; the rest still works |
-| `-ibtreenum` | **experimental:** makes macOS detect the controller again after a fresh firmware load, see below |
+| `-ibtnoreenum` | never resets the controller, so the mouse may not end the first sleep; the rest still works |
 
-### `-ibtreenum`: the first sleep after a boot
-
-On the test laptop, a Bluetooth mouse can't end the first sleep after a boot, but it can end every later one. On a normal boot, macOS detects the controller before its firmware is loaded. Every wake detects it again, with the firmware already running, and from then on the mouse works.
-
-With `-ibtreenum` the kext does that second detection shortly after the firmware load:
-
-- **When:** the firmware loaded, and the controller's drivers took 500 ms or longer to start. On the test laptop that is about 1250 ms with a firmware load and 12 to 56 ms without.
-- **What:** one USB reset of the controller, as soon as macOS is done setting it up and before `bluetoothd` uses it. `bluetoothd` waits in the meantime, for 5 seconds at most.
-- **If macOS refuses the reset as "not ready":** one second try, 2 seconds later, with the USB device opened for a moment.
-- **Limits:** at most one reset per boot, and never more than two tries. It is skipped if `bluetoothd` already uses the controller, or during a shutdown.
-
-**Not proven yet:** whether this is enough to make the mouse work. In the first test, with version 0.3.0, macOS refused the reset, probably because it came too early. If the controller doesn't come back after the reset, Bluetooth is gone until you restart without the boot-arg.
+If Bluetooth is missing after a boot, try `-ibtnoreenum`. `-ibtreenum` from the test versions 0.3.x isn't needed any more and has no effect.
 
 ## Check it
 
@@ -97,22 +100,22 @@ ioreg -rc IntelBTWakeFix -d1 -w0 | grep -E '"(Version|Waits|Ended|LastWait|Longe
 | `EndedControllerBack` | waits that ended because the controller was back: the good case |
 | `EndedTimeLimit` | waits that ran into the 5 s limit |
 | `EndedShutdown` | waits cut short by a shutdown or restart |
-| `EndedNoReset` | waits that ended because the reset of `-ibtreenum` failed or was skipped |
+| `EndedNoReset` | waits that ended because the reset after the boot failed or was skipped |
 | `LastWaitMs`, `LongestWaitMs` | length of the last and the longest wait, in milliseconds |
 | `RecentWaitsMs` | the last eight, newest first |
 | `LastResult` | how the last wait ended |
 | `Restarts` | how often a stuck `bluetoothd` was restarted |
 | `LastRestartCheck` | what was decided when the controller was last back: `restarted`, `not needed: …`, `skipped: …` or `off` |
 | `LoadMs` | how long the controller's drivers took to start, last time; `unknown` if the controller was there before the kext |
-| `Reenum` | what was decided for `-ibtreenum`: `done`, `failed`, `not needed: …`, `skipped: …` or `off`; `started` while it is under way |
+| `Reenum` | what was decided about the reset after the boot: `done`, `failed`, `not needed: …`, `skipped: …` or `off`; `started` while it is under way |
 
 Once a reset was planned, these are there too:
 
 | Key | Meaning |
 |---|---|
 | `ReenumCount` | `1` if the reset worked |
-| `ReenumTry1`, `ReenumTry2` | for each try: the time since the drivers had started, macOS's answer (`0x00000000` is success, `0xe00002d8` is "not ready"), and the state of the USB device right before it: IOKit's busy count, whether it was open, and its power state (0 off, 1 asleep, 2 on) |
-| `ReenumOpenedDevice` | whether the kext had to open the USB device for it |
+| `ReenumTry1`, `ReenumTry2` | for each try: the time since the drivers had started, macOS's answer (`0x00000000` is success, `0xe00002d8` is "not ready", `0xe00002c5` means that something else has the device open), and the state of the USB device right before it: IOKit's busy count, whether something else had it open, and its power state (0 off, 1 asleep, 2 on) |
+| `ReenumOpenedDevice` | whether the kext could open the USB device for it |
 | `ReenumControllerBack` | whether the controller came back |
 | `ReenumLoadMsBefore`, `ReenumLoadMsAfter` | `LoadMs` of both detections; a high second value means that the firmware was lost and loaded again |
 | `ReenumRemoteWakeBefore`, `ReenumRemoteWakeAfter` | whether the controller said that it can wake the computer |
@@ -130,9 +133,20 @@ Huawei MateBook 16 (Ryzen 7 5800H, SMBIOS MacBookPro16,2), Intel AX210 (`8087:00
 
 The times are from the moment the controller disappears until Bluetooth is on. A mouse needs another second or two to reconnect. The longest wait was 0.39 s, so the 5 s limit was never reached.
 
+**First sleep after a boot:** without the reset, the mouse ended none of the first sleeps on normal boots. With it (version 0.3.1, two boots), the controller sent a wake signal in the first sleep both times. One of those wakes was the mouse being moved, the other one is described below.
+
 ## Known issues
 
-- **A Bluetooth mouse can't end the first sleep after a boot** on the test laptop. Every later sleep can be ended with the mouse. It also happened before this kext was installed, and restarting `bluetoothd` before that first sleep doesn't help. `-ibtreenum` is an attempt to fix it, see [above](#-ibtreenum-the-first-sleep-after-a-boot).
+**Bluetooth devices can wake the laptop without being touched.** The controller also sends its wake signal in these two cases:
+
+- **A device drops its connection during sleep.** For example, a mouse switches itself off after a while without use (about 30 minutes in our test), or headphones are switched to a phone.
+- **A mouse asks for different connection settings.** Some do that 5, 35 and 65 seconds after they connect, and macOS refuses. If the laptop is already asleep by then, the request wakes it. Waiting a good minute after a boot, a wake or a reconnect before you put the laptop to sleep avoids this case, but not the first one.
+
+This comes from the controller and the devices, not from this kext. But because the kext makes wake signals work from the first sleep on, that sleep is affected too.
+
+On the test laptop, such a wake left the display off, and in one test the laptop went back to sleep by itself after 45 seconds. A tool that turns the display on after every wake does so here too.
+
+If it bothers you, turn Bluetooth off for sleep, by hand or with [Bluesnooze](https://github.com/odlp/bluesnooze). A Bluetooth mouse then can't wake the laptop at all. The power button, the lid and other wake sources aren't affected.
 
 ## Building
 

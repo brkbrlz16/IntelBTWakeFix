@@ -37,8 +37,8 @@ private:
         uint32_t ms;                // since the drivers had started
         uint32_t busy;              // IOKit's busy count of the device
         uint32_t power;             // 0 off, 1 suspended, 2 on
-        bool open;                  // by anyone
-        IOReturn result;
+        bool open;                  // by somebody else
+        IOReturn result;            // of reset(), or kIOReturnExclusiveAccess
     };
 
     struct Stats {
@@ -61,7 +61,7 @@ private:
         const char *reenum;             // what was decided about the reset
         uint32_t tryCount;
         Try tries[kMaxTries];
-        bool resetOpened;               // the device had to be opened for it
+        bool resetOpened;               // the device could be opened for it
         bool backAfterReset;
         uint32_t loadBeforeMs;
         uint32_t loadAfterMs;
@@ -75,7 +75,7 @@ private:
     IOLock *publishLock;
 
     thread_call_t timer;
-    thread_call_t resetCall;        // nullptr unless the re-enumeration is enabled
+    thread_call_t resetCall;        // nullptr if the re-enumeration is switched off
     IONotifier *seenNotifier;
     IONotifier *goneNotifier;
     IONotifier *backNotifier;

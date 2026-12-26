@@ -332,7 +332,7 @@ static void off_switch_and_failed_starts() {
     // [reset thread], 2 locks, timer, power, dictionary, [first published], matched, terminated.
     // The kext works without the two in brackets.
     for (int reenum = 0; reenum < 2; reenum++) {
-        mock::bootArgReenum = reenum != 0;
+        mock::bootArgNoReenum = !reenum;
         int seen = 5 + reenum;
         for (int n = 0; n < 8 + reenum; n++) {
             bool optional = n == seen || (reenum && n == 0);
@@ -343,7 +343,7 @@ static void off_switch_and_failed_starts() {
         }
         System s; mock::failAlloc = 8 + reenum; CHECK(s.startFix()); mock::failAlloc = -1; s.stopFix();
     }
-    mock::bootArgReenum = false;
+    mock::bootArgNoReenum = true;
 }
 
 static void diagnostics() {
@@ -363,17 +363,17 @@ static void diagnostics() {
 static const uint64_t kFresh = 1250;    // ms, as measured on a boot
 // The port: a reset takes the device away and brings it back in a thread of its own
 struct Port {
-    System &s; Usb *bt; std::vector<std::thread> t; uint64_t again = 0; bool back = true; int notOpen = 0; std::atomic<bool> gone {false};
+    System &s; Usb *bt; std::vector<std::thread> t; uint64_t again = 0; bool back = true; std::atomic<bool> gone {false};
     Port(System &sys, Usb *d) : s(sys), bt(d) {
         bt->onReset = [this]() -> IOReturn {
-            if (notOpen && bt->owner == nullptr) return kIOReturnNotOpen;
             t.emplace_back([this] { sleepMs(20); unplug(s, bt); gone = true; if (back) { sleepMs(280); plug(s, bt, again); } });
             return kIOReturnSuccess; };
     }
     void join() { for (auto &x : t) x.join(); t.clear(); }
     ~Port() { join(); bt->onReset = nullptr; }
 };
-struct Reenum { Reenum() { mock::bootArgReenum = true; } ~Reenum() { mock::bootArgReenum = false; mock::holdEntered = false; } };
+// Without a boot-arg, as it is for everybody
+struct Reenum { Reenum() { mock::bootArgNoReenum = false; } ~Reenum() { mock::bootArgNoReenum = true; mock::holdEntered = false; } };
 template <typename F> static bool until(F f) { for (int i = 0; i < 40000; i++) { if (f()) return true; std::this_thread::sleep_for(microseconds(50)); } return false; }
 // The values are written one after the other: having the lock means that all of them are there
 static bool decided(System &s, const char *what) {
@@ -398,7 +398,7 @@ static void reset_once_after_a_fresh_load() {
       CHECK(bt->entryId != firstId); CHECK(bt->resets == 1);
       CHECK(mock::quietMoments == quiet + 1);           // no quiet moment between the two detections
       CHECK(s.root->busyState() == 0);
-      CHECK(s.fix->prop("ReenumCount") == "1"); CHECK(tryIs(s, 1, "0x00000000, busy 0, open no, power 2")); CHECK(tryMs(s, 1) >= 250); CHECK(tryMs(s, 1) < 2000); CHECK(s.fix->prop("ReenumTry2") == "none"); CHECK(s.fix->prop("ReenumOpenedDevice") == "no"); CHECK(s.fix->prop("ReenumControllerBack") == "yes");
+      CHECK(s.fix->prop("ReenumCount") == "1"); CHECK(tryIs(s, 1, "0x00000000, busy 0, open no, power 2")); CHECK(tryMs(s, 1) >= 250); CHECK(tryMs(s, 1) < 2000); CHECK(s.fix->prop("ReenumTry2") == "none"); CHECK(s.fix->prop("ReenumOpenedDevice") == "yes"); CHECK(bt->owner == nullptr); CHECK(s.fix->prop("ReenumControllerBack") == "yes");
       CHECK(atoi(s.fix->prop("ReenumLoadMsBefore").c_str()) >= 1250); CHECK(atoi(s.fix->prop("ReenumLoadMsAfter").c_str()) < 1000);
       CHECK(s.fix->prop("ReenumRemoteWakeBefore") == "yes"); CHECK(s.fix->prop("ReenumRemoteWakeAfter") == "yes");
       CHECK(s.fix->prop("EndedControllerBack") == "1"); CHECK(s.fix->prop("EndedTimeLimit") == "0");
@@ -415,10 +415,10 @@ static void firmware_lost_by_the_reset() {
     finish(s); bt->release();
 }
 
-static void no_reset_without_the_argument() {
+static void no_reset_when_switched_off() {
     System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0);
     { Port p(s, bt); CHECK(s.fix->prop("LoadMs") == "unknown"); plug(s, bt, kFresh); drainTimers(); CHECK(bt->resets == 0); CHECK(s.fix->prop("Waits") == "0");
-      CHECK(s.fix->prop("Reenum") == "off (-ibtreenum is not set)"); CHECK(atoi(s.fix->prop("LoadMs").c_str()) >= 1250); CHECK(s.fix->prop("ReenumTry1") == ""); }
+      CHECK(s.fix->prop("Reenum") == "off (-ibtnoreenum)"); CHECK(atoi(s.fix->prop("LoadMs").c_str()) >= 1250); CHECK(s.fix->prop("ReenumTry1") == ""); }
     CHECK(s.root->busyState() == 0); finish(s); bt->release();
 }
 
@@ -466,19 +466,22 @@ static void failed_reset_changes_nothing() {
     finish(s); bt->release();
 }
 
-static void reset_that_needs_the_device_open() {
+static void device_open_elsewhere() {
     Reenum on;
-    { System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0);
-      { Port p(s, bt); p.notOpen = 1; plug(s, bt, kFresh); CHECK(decided(s, "done")); p.join(); drainTimers();
-        CHECK(bt->resets == 2); CHECK(bt->owner == nullptr); CHECK(s.fix->prop("ReenumOpenedDevice") == "yes"); CHECK(s.fix->prop("ReenumCount") == "1"); CHECK(s.root->busyState() == 0); }
+    // Leave it to whoever has it. Asked twice, never reset.
+    { System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0); IOService other; bt->owner = &other;
+      { Port p(s, bt); plug(s, bt, kFresh); CHECK(decided(s, "failed: something else has the device open")); CHECK(until([&] { return s.root->busyState() == 0; })); CHECK(bt->owner == &other); CHECK(bt->resets == 0);
+      CHECK(s.fix->prop("ReenumOpenedDevice") == "no"); CHECK(tryIs(s, 1, "0xe00002c5, busy 0, open yes, power 2")); CHECK(tryIs(s, 2, "0xe00002c5, busy 0, open yes, power 2")); CHECK(s.fix->prop("ReenumCount") == "0"); CHECK(s.fix->prop("EndedNoReset") == "1");
+      drainTimers(); unplug(s, bt); plug(s, bt); CHECK(s.fix->prop("ReenumControllerBack") == "no"); bt->owner = nullptr; finish(s); }
+      bt->release(); }
+    // It is closed in time for the second try
+    { System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0); IOService other; bt->owner = &other;
+      { Port p(s, bt); plug(s, bt, kFresh); CHECK(until([&] { IOLockLock(s.fix->stateLock); bool one = s.fix->stats.tryCount == 1; IOLockUnlock(s.fix->stateLock); return one; })); { std::lock_guard<std::recursive_mutex> g(bt->arbitration); bt->owner = nullptr; }
+        CHECK(decided(s, "done")); p.join(); drainTimers(); CHECK(bt->resets == 1); CHECK(bt->owner == nullptr); CHECK(tryIs(s, 2, "0x00000000, busy 0, open no, power 2")); CHECK(s.fix->prop("ReenumOpenedDevice") == "yes"); CHECK(s.root->busyState() == 0); }
       finish(s); bt->release(); }
-    // Somebody else has it open: fail, and leave theirs alone
-    { System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0); IOService other; bt->owner = &other; bt->onReset = [] { return kIOReturnNotOpen; };
-      plug(s, bt, kFresh); CHECK(decided(s, "failed: something else has the device open")); CHECK(until([&] { return s.root->busyState() == 0; })); CHECK(bt->owner == &other); CHECK(s.fix->prop("ReenumOpenedDevice") == "no"); CHECK(tryIs(s, 1, "0xe00002cd, busy 0, open yes, power 2"));
-      drainTimers(); bt->owner = nullptr; bt->onReset = nullptr; finish(s); bt->release(); }
-    // Opening helps nothing: closed again all the same
-    { System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0); bt->onReset = [bt] { return bt->owner ? kIOReturnNotResponding : kIOReturnNotOpen; };
-      plug(s, bt, kFresh); CHECK(decided(s, "failed")); drainTimers(); CHECK(bt->owner == nullptr); CHECK(s.root->busyState() == 0); bt->onReset = nullptr; finish(s); bt->release(); }
+    // Another error: closed again all the same
+    { System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0); bt->onReset = [] { return kIOReturnNotResponding; };
+      plug(s, bt, kFresh); CHECK(decided(s, "failed")); drainTimers(); CHECK(bt->resets == 1); CHECK(bt->owner == nullptr); CHECK(s.root->busyState() == 0); bt->onReset = nullptr; finish(s); bt->release(); }
 }
 
 // The device already existed when the kext started
@@ -531,7 +534,7 @@ static void waits_until_iokit_is_done() {
 static void device_that_stays_busy() {
     Reenum on; System s; CHECK(s.startFix()); Usb *bt = new Usb(s.root, 0x8087, 0xE0); bt->power = 1;
     { Port p(s, bt); bt->adjustBusy(1); plug(s, bt, kFresh); CHECK(decided(s, "failed")); CHECK(bt->resets == 2); drainTimers();
-      CHECK(tryMs(s, 1) >= 2250); CHECK(tryIs(s, 1, "0xe00002d8, busy 1, open no, power 1")); CHECK(tryIs(s, 2, "0xe00002d8, busy 1, open yes, power 1"));
+      CHECK(tryMs(s, 1) >= 2250); CHECK(tryIs(s, 1, "0xe00002d8, busy 1, open no, power 1")); CHECK(tryIs(s, 2, "0xe00002d8, busy 1, open no, power 1"));
       CHECK(s.fix->busyState() == 0); CHECK(s.fix->prop("EndedNoReset") == "1"); CHECK(s.fix->prop("EndedTimeLimit") == "0"); CHECK(bt->owner == nullptr);
       bt->adjustBusy(-1); }
     CHECK(s.root->busyState() == 0); finish(s); bt->release();
@@ -543,7 +546,7 @@ static void one_second_try_when_not_ready() {
       { Port p(s, bt); auto normal = bt->onReset; bt->onReset = [&, normal]() -> IOReturn { return bt->resets == 1 ? kIOReturnNotReady : normal(); }; int quiet = mock::quietMoments;
         plug(s, bt, kFresh); CHECK(decided(s, "done")); p.join(); drainTimers();
         CHECK(bt->resets == 2); CHECK(mock::quietMoments == quiet + 1);        // bluetoothd was held back all the time
-        CHECK(tryIs(s, 1, "0xe00002d8, busy 0, open no, power 2")); CHECK(tryIs(s, 2, "0x00000000, busy 0, open yes, power 2")); CHECK(tryMs(s, 2) >= tryMs(s, 1) + 2000);
+        CHECK(tryIs(s, 1, "0xe00002d8, busy 0, open no, power 2")); CHECK(tryIs(s, 2, "0x00000000, busy 0, open no, power 2")); CHECK(tryMs(s, 2) >= tryMs(s, 1) + 2000);
         CHECK(s.fix->prop("ReenumCount") == "1"); CHECK(s.fix->prop("ReenumOpenedDevice") == "yes"); CHECK(s.fix->prop("ReenumControllerBack") == "yes"); CHECK(bt->owner == nullptr);
         CHECK(s.fix->prop("EndedControllerBack") == "1"); CHECK(s.fix->prop("EndedTimeLimit") == "0"); CHECK(s.fix->refCount() == 1);
         unplug(s, bt); plug(s, bt, kFresh); drainTimers(); CHECK(bt->resets == 2); }
@@ -570,7 +573,7 @@ static void changes_before_the_second_try() {
         if (what == 5) s.fix->endWait(IntelBTWakeFix::kDeviceBack);
         CHECK(decided(s, expected[what])); sleepMs(100); CHECK(bt->resets == 1); CHECK(s.root->busyState() == (what == 2 ? 1u : 0u)); CHECK(bt->owner == (what == 4 ? &other : nullptr));
         if (what == 2) { plug(s, bt); CHECK(s.fix->prop("ReenumControllerBack") == "no"); }
-        drainTimers(); CHECK(s.root->busyState() == 0); CHECK(s.fix->refCount() == 1); CHECK(s.fix->prop("ReenumTry2") == "none");
+        drainTimers(); CHECK(s.root->busyState() == 0); CHECK(s.fix->refCount() == 1); if (what == 4) CHECK(tryIs(s, 2, "0xe00002c5, busy 0, open yes, power 2")); else CHECK(s.fix->prop("ReenumTry2") == "none");
         bt->owner = nullptr; bt->onReset = nullptr;
         if (what == 1) { { std::lock_guard<std::mutex> n(mock::notifyLock); mock::services.clear(); } mock::clearProcs(); } else finish(s);
         bt->release();
@@ -598,7 +601,7 @@ static void changes_before_the_reset_thread_runs() {
 
 // bluetoothd opens the controller just before the reset takes it away, and gets stuck
 static void user_that_slips_in_is_restarted() {
-    Reenum on; System s; mock::asleep = 0; CHECK(s.startFix()); mock::spawn(166, "bluetoothd"); Bt *bt = new Bt(s.root, 166, false);
+    Reenum on; System s; mock::asleep = 0; CHECK(s.startFix()); mock::spawn(166, "bluetoothd"); Bt *bt = new Bt(s.root, 166, false); bt->owner = nullptr;
     { Port p(s, bt); auto normal = bt->onReset; bt->onReset = [&, normal] { { std::lock_guard<std::recursive_mutex> g(bt->if0->arbitration); bt->if0->owner = bt->uc0; } return normal(); };
       plug(s, bt, kFresh); CHECK(decided(s, "done")); p.join(); CHECK(kills() == 1); CHECK(s.fix->prop("LastRestartCheck") == "restarted");
       mock::spawn(167, "bluetoothd"); bt->uc0->creator = "pid 167, bluetoothd"; dropAndReturn(s, bt); CHECK(kills() == 1);     // no licence for more
@@ -613,8 +616,8 @@ static void reset_stress(int rounds) {
     for (int r = 0; r < rounds; r++) {
         unsigned seed = r * 2654435761u; auto rnd = [&](unsigned n) { seed = seed * 69069 + 1; return (seed >> 12) % n; };
         System s; CHECK(s.startFix()); mock::spawn(166, "bluetoothd"); mock::asleep = 0;
-        Bt *bt = new Bt(s.root, 166, rnd(5) == 0);
-        std::atomic<int> cmds {0}; std::atomic<bool> go {true}; unsigned mode = rnd(8), first = rnd(4) ? kFresh : 0, end = rnd(3), when = rnd(3000); bool sync = rnd(2), drop = rnd(3) == 0;
+        IOService holder; Bt *bt = new Bt(s.root, 166, rnd(5) == 0);
+        std::atomic<int> cmds {0}; std::atomic<bool> go {true}; unsigned mode = rnd(8), first = rnd(4) ? kFresh : 0, end = rnd(3), when = rnd(3000); bool sync = rnd(2), drop = rnd(3) == 0; bt->owner = mode == 4 ? &holder : nullptr;
         // The port's work loop: everything that happens to the device happens here, one after the other
         std::thread port([&] {
             plug(s, bt, first); bool here = true;
@@ -624,7 +627,7 @@ static void reset_stress(int rounds) {
         });
         bt->onReset = [&]() -> IOReturn {
             if (mode == 3) return kIOReturnNotResponding;
-            if (mode == 4 && !bt->isOpen(s.fix)) return kIOReturnNotOpen;
+            if (!bt->isOpen(s.fix)) mock::error("reset without the device open");
             if (mode == 5) sleepMs(600);
             if (mode == 6) return kIOReturnNotReady;
             if (mode == 7 && bt->resets == 1) return kIOReturnNotReady;
@@ -638,7 +641,7 @@ static void reset_stress(int rounds) {
         if (end != 1) s.stopFix();
         drainTimers(); CHECK(bt->resets <= 2); CHECK(s.fix->stats.reenums <= 1); done += s.fix->stats.reenums;
         CHECK(s.root->busyState() == 0); CHECK(s.fix->busyState() == 0); CHECK(s.fix->refCount() == 1); CHECK(bt->owner != s.fix); CHECK(bt->refCount() == 1);
-        bt->onReset = nullptr; { std::lock_guard<std::mutex> n(mock::notifyLock); mock::services.clear(); } mock::clearProcs(); CHECK(mock::procRefs == 0); bt->release();
+        CHECK(bt->owner == (mode == 4 ? &holder : nullptr)); bt->owner = nullptr; bt->onReset = nullptr; { std::lock_guard<std::mutex> n(mock::notifyLock); mock::services.clear(); } mock::clearProcs(); CHECK(mock::procRefs == 0); bt->release();
         if (failures + mock::errors != before) { fprintf(stderr, "    round %d mode %u end %u\n", r, mode, end); break; }
     }
     mock::chaos = false; CHECK(rounds < 20 || done > rounds / 10);
@@ -689,8 +692,8 @@ int main(int argc, char **argv) {
     RUN(bluetooth_off_is_left_alone()); RUN(one_restart_per_sleep()); RUN(second_drop_keeps_the_user()); RUN(old_user_is_forgotten());
     RUN(no_restart_when_switched_off_or_shutting_down()); RUN(both_failures_end_with_a_working_bluetoothd());
     RUN(off_switch_and_failed_starts()); RUN(diagnostics());
-    RUN(reset_once_after_a_fresh_load()); RUN(firmware_lost_by_the_reset()); RUN(no_reset_without_the_argument()); RUN(no_reset_when_not_needed()); RUN(load_time_belongs_to_the_controller());
-    RUN(no_reset_of_a_controller_in_use()); RUN(failed_reset_changes_nothing()); RUN(reset_that_needs_the_device_open()); RUN(controller_older_than_the_kext());
+    RUN(reset_once_after_a_fresh_load()); RUN(firmware_lost_by_the_reset()); RUN(no_reset_when_switched_off()); RUN(no_reset_when_not_needed()); RUN(load_time_belongs_to_the_controller());
+    RUN(no_reset_of_a_controller_in_use()); RUN(failed_reset_changes_nothing()); RUN(device_open_elsewhere()); RUN(controller_older_than_the_kext());
     RUN(waits_until_iokit_is_done()); RUN(device_that_stays_busy()); RUN(one_second_try_when_not_ready()); RUN(changes_before_the_second_try());
     RUN(controller_lost_by_the_reset()); RUN(reset_that_hangs()); RUN(changes_before_the_reset_thread_runs()); RUN(user_that_slips_in_is_restarted());
     RUN(reset_stress(rounds)); RUN(stress(rounds));

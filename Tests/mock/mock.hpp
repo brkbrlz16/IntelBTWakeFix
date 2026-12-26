@@ -11,7 +11,7 @@
 //    - proc_find() fails for a process that has quit; its reference pins the pid.
 //    - "First published" comes before the drivers start, "matched" after.
 //    - reset() must not be called from a handler, which can run in the port's work loop,
-//      and is refused while IOKit is still busy with the device.
+//      and is refused while IOKit is still busy with the device or nobody has it open.
 //    - thread_call_enter_delayed() returns true if the call was already pending;
 //      thread_call_cancel() doesn't wait for a running call.
 //
@@ -42,7 +42,7 @@ typedef int IOReturn;
 typedef size_t vm_size_t;
 typedef uint32_t IOOptionBits;
 typedef bool boolean_t;
-enum : IOReturn { kIOReturnSuccess = 0, kIOReturnUnsupported = (int)0xe00002c7, kIOReturnNotOpen = (int)0xe00002cd, kIOReturnNotReady = (int)0xe00002d8, kIOReturnTimeout = (int)0xe00002d6,
+enum : IOReturn { kIOReturnSuccess = 0, kIOReturnUnsupported = (int)0xe00002c7, kIOReturnNotOpen = (int)0xe00002cd, kIOReturnExclusiveAccess = (int)0xe00002c5, kIOReturnNotReady = (int)0xe00002d8, kIOReturnTimeout = (int)0xe00002d6,
                 kIOReturnAborted = (int)0xe00002eb, kIOReturnNotResponding = (int)0xe00002ed };
 enum : UInt32 {
     kIOMessageSystemWillSleep = 0xe0000280, kIOMessageSystemWillPowerOff = 0xe0000250,
@@ -53,7 +53,7 @@ namespace mock {
 constexpr uint64_t kSpeed = 100;
 inline std::atomic<int> errors {0};
 inline std::atomic<int> liveObjects {0}, liveLocks {0}, liveCalls {0};
-inline std::atomic<bool> bootArgOff {false}, bootArgNoKill {false}, bootArgReenum {false};
+inline std::atomic<bool> bootArgOff {false}, bootArgNoKill {false}, bootArgNoReenum {true};     // most tests are about something else
 inline std::atomic<int> failAlloc {-1};     // the n-th allocation from now on fails
 inline bool allocFails() { int v = failAlloc.load(); return v >= 0 && failAlloc.fetch_sub(1) == 0; }
 inline void error(const char *what) { errors++; fprintf(stderr, "    ERROR: %s\n", what); }
@@ -190,7 +190,7 @@ inline boolean_t thread_call_free(thread_call_t c) {
     if (c->pending) { mock::error("timer freed while armed"); return false; }
     mock::calls.remove(c); mock::liveCalls--; delete c; return true;
 }
-inline bool PE_parse_boot_argn(const char *n, void *, int) { return (!strcmp(n, "-ibtwakeoff") && mock::bootArgOff) || (!strcmp(n, "-ibtwakenokill") && mock::bootArgNoKill) || (!strcmp(n, "-ibtreenum") && mock::bootArgReenum); }
+inline bool PE_parse_boot_argn(const char *n, void *, int) { return (!strcmp(n, "-ibtwakeoff") && mock::bootArgOff) || (!strcmp(n, "-ibtwakenokill") && mock::bootArgNoKill) || (!strcmp(n, "-ibtnoreenum") && mock::bootArgNoReenum); }
 
 // --- processes -------------------------------------------------------------
 struct Proc { std::string name; bool exiting = false; int refs = 0; };
@@ -376,7 +376,7 @@ public:
         mock::noLocks("reset with a driver lock held");
         if (mock::inHandler) mock::error("reset from a notification handler");
         resets++; mock::yield();
-        if (busyState()) return kIOReturnNotReady;     // what the real one is suspected to do
+        if (busyState() || !isOpen()) return kIOReturnNotReady;     // what the real one is suspected to do
         return onReset ? onReset() : kIOReturnNotResponding;
     }
 };
