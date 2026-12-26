@@ -9,6 +9,8 @@
 //    - Handlers run without an arbitration lock, but with the caller's gate held.
 //    - Asking whether a service is open takes its arbitration lock.
 //    - proc_find() fails for a process that has quit; its reference pins the pid.
+//    - "First published" comes before the drivers start, "matched" after.
+//    - reset() must not be called from a handler, which can run in the port's work loop.
 //    - thread_call_enter_delayed() returns true if the call was already pending;
 //      thread_call_cancel() doesn't wait for a running call.
 //
@@ -23,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <list>
 #include <map>
 #include <mutex>
@@ -38,7 +41,8 @@ typedef int IOReturn;
 typedef size_t vm_size_t;
 typedef uint32_t IOOptionBits;
 typedef bool boolean_t;
-enum : IOReturn { kIOReturnSuccess = 0, kIOReturnUnsupported = (int)0xe00002c7 };
+enum : IOReturn { kIOReturnSuccess = 0, kIOReturnUnsupported = (int)0xe00002c7, kIOReturnNotOpen = (int)0xe00002cd,
+                kIOReturnAborted = (int)0xe00002eb, kIOReturnNotResponding = (int)0xe00002ed };
 enum : UInt32 {
     kIOMessageSystemWillSleep = 0xe0000280, kIOMessageSystemWillPowerOff = 0xe0000250,
     kIOMessageSystemWillRestart = 0xe0000310, kIOMessageSystemHasPoweredOn = 0xe0000300
@@ -48,12 +52,14 @@ namespace mock {
 constexpr uint64_t kSpeed = 100;
 inline std::atomic<int> errors {0};
 inline std::atomic<int> liveObjects {0}, liveLocks {0}, liveCalls {0};
-inline std::atomic<bool> bootArgOff {false}, bootArgNoKill {false};
+inline std::atomic<bool> bootArgOff {false}, bootArgNoKill {false}, bootArgReenum {false};
 inline std::atomic<int> failAlloc {-1};     // the n-th allocation from now on fails
 inline bool allocFails() { int v = failAlloc.load(); return v >= 0 && failAlloc.fetch_sub(1) == 0; }
 inline void error(const char *what) { errors++; fprintf(stderr, "    ERROR: %s\n", what); }
 // Driver locks held by this thread
 inline thread_local std::vector<void *> held;
+inline thread_local int inHandler = 0;
+inline std::atomic<int> quietMoments {0};      // how often the root became quiet
 inline std::mutex orderLock;
 inline std::set<std::pair<void *, void *>> order;
 // Random short pauses at the places where another thread could get in between
@@ -116,9 +122,11 @@ public:
 };
 class OSNumber : public OSObject { uint64_t v; public: explicit OSNumber(uint64_t n) : v(n) {} uint32_t unsigned32BitValue() const { return (uint32_t)v; } };
 class OSString : public OSObject { std::string v; public: explicit OSString(const std::string &t) : v(t) {} const char *getCStringNoCopy() const { return v.c_str(); } };
+class OSBoolean : public OSObject { bool v; public: explicit OSBoolean(bool b) : v(b) {} bool getValue() const { return v; } };
 class OSDictionary : public OSObject { public: std::string cls; };
 class OSSymbol {};
-inline OSSymbol matchedSym, terminatedSym;
+inline OSSymbol matchedSym, terminatedSym, firstPublishSym;
+inline const OSSymbol *gIOFirstPublishNotification = &firstPublishSym;
 inline const OSSymbol *gIOMatchedNotification = &matchedSym, *gIOTerminatedNotification = &terminatedSym;
 #define OSDynamicCast(T, o) dynamic_cast<T *>(o)
 #define OSSafeReleaseNULL(o) do { if (o) { (o)->release(); (o) = nullptr; } } while (0)
@@ -135,6 +143,7 @@ inline std::list<ThreadCall *> calls;
 inline std::atomic<bool> stopTimers {false};
 inline std::atomic<int> callsRunning {0};
 inline std::atomic<bool> stealCalls {false};  // cancel comes too late: the call has just started running ...
+inline std::atomic<bool> holdEntered {false};  // thread_call_enter()ed calls don't get a thread while this is true
 inline std::atomic<bool> holdStolen {false};  // ... and doesn't get any further until this is false
 inline void timerThread() {
     while (!stopTimers) {
@@ -142,7 +151,7 @@ inline void timerThread() {
         {
             std::lock_guard<std::mutex> g(callLock);
             for (auto *c : calls)
-                if (c->pending && mach_absolute_time() >= c->when) { due = c; c->pending = false; fn = c->fn; arg = c->arg; break; }
+                if (c->pending && mach_absolute_time() >= c->when && !(c->when == 0 && holdEntered)) { due = c; c->pending = false; fn = c->fn; arg = c->arg; break; }
             if (due) callsRunning++;
         }
         if (due) { std::thread([fn, arg] { yield(); fn(arg, nullptr); callsRunning--; }).detach(); }
@@ -158,6 +167,7 @@ inline thread_call_t thread_call_allocate(void (*fn)(void *, void *), void *arg)
 inline boolean_t thread_call_enter_delayed(thread_call_t c, uint64_t d) {
     std::lock_guard<std::mutex> g(mock::callLock); bool was = c->pending; c->pending = true; c->when = d; return was;
 }
+inline boolean_t thread_call_enter(thread_call_t c) { return thread_call_enter_delayed(c, 0); }
 inline boolean_t thread_call_cancel(thread_call_t c) {
     std::lock_guard<std::mutex> g(mock::callLock);
     if (c->pending && mock::stealCalls) {
@@ -174,7 +184,7 @@ inline boolean_t thread_call_free(thread_call_t c) {
     if (c->pending) { mock::error("timer freed while armed"); return false; }
     mock::calls.remove(c); mock::liveCalls--; delete c; return true;
 }
-inline bool PE_parse_boot_argn(const char *n, void *, int) { return (!strcmp(n, "-ibtwakeoff") && mock::bootArgOff) || (!strcmp(n, "-ibtwakenokill") && mock::bootArgNoKill); }
+inline bool PE_parse_boot_argn(const char *n, void *, int) { return (!strcmp(n, "-ibtwakeoff") && mock::bootArgOff) || (!strcmp(n, "-ibtwakenokill") && mock::bootArgNoKill) || (!strcmp(n, "-ibtreenum") && mock::bootArgReenum); }
 
 // --- processes -------------------------------------------------------------
 struct Proc { std::string name; bool exiting = false; int refs = 0; };
@@ -229,6 +239,7 @@ inline std::mutex notifyLock;                   // LOCKWRITENOTIFY
 inline std::condition_variable notifyWake;
 inline std::list<IONotifier *> notifiers;
 inline std::list<IOService *> services;         // matched USB devices
+inline std::list<IOService *> published;        // and those whose drivers are still starting
 }
 class IONotifier : public OSObject {
 public:
@@ -253,7 +264,9 @@ public:
             if (!enabled) return;
             running.push_back(std::this_thread::get_id());
         }
+        mock::inHandler++;
         call();
+        mock::inHandler--;
         std::lock_guard<std::mutex> g(mock::notifyLock);
         running.erase(std::find(running.begin(), running.end(), std::this_thread::get_id()));
         mock::notifyWake.notify_all();
@@ -270,6 +283,12 @@ public:
     std::map<std::string, uint32_t> numbers;
     std::string creator;                        // IOUserClientCreator
     std::vector<IOService *> children;
+    std::atomic<bool> firmware {true}, inactive {false};
+    std::atomic<uint64_t> entryId {0};
+    uint64_t getRegistryEntryID() { return entryId; }
+    bool isInactive() const { return inactive; }
+    bool open(IOService *who) { mock::noLocks("open with a driver lock held"); std::lock_guard<std::recursive_mutex> g(arbitration); if (owner && owner != who) return false; owner = who; return true; }
+    void close(IOService *who) { mock::noLocks("close with a driver lock held"); std::lock_guard<std::recursive_mutex> g(arbitration); if (owner != who) mock::error("closed by someone who didn't have it open"); owner = nullptr; }
     IOService *owner = nullptr;                 // who has it open
     std::mutex propLock; std::map<std::string, std::string> props;
 
@@ -285,6 +304,7 @@ public:
     }
     OSObject *copyProperty(const char *k) {
         if (!strcmp(k, "IOUserClientCreator")) return creator.empty() ? nullptr : new OSString(creator);
+        if (!strcmp(k, "FirmwareLoaded")) return firmware ? new OSBoolean(true) : nullptr;
         auto i = numbers.find(k); return i == numbers.end() ? nullptr : new OSNumber(i->second); }
     bool setProperty(const char *k, const char *v) { std::lock_guard<std::mutex> g(propLock); props[k] = v; return true; }
     bool setProperty(const char *k, unsigned long long v, unsigned) { return setProperty(k, std::to_string(v).c_str()); }
@@ -302,6 +322,7 @@ public:
             else next->busy += delta;
             bool nowQuiet = next->busy == 0;
             if (nowQuiet) next->quiet.notify_all();
+            if (nowQuiet && !next->parent) mock::quietMoments++;
             delta = nowQuiet ? -1 : 1;
             next = (wasQuiet || nowQuiet) ? next->parent : nullptr;
         }
@@ -323,10 +344,25 @@ public:
         {
             std::lock_guard<std::mutex> g(mock::notifyLock);
             mock::notifiers.push_back(n);
-            if (type == gIOMatchedNotification) for (auto *s : mock::services) if (s->cls == n->cls) { s->retain(); existing.push_back(s); }
+            auto take = [&](std::list<IOService *> &l) { for (auto *s : l) if (s->cls == n->cls) { s->retain(); existing.push_back(s); } };
+            if (type == gIOMatchedNotification) take(mock::services);
+            if (type == gIOFirstPublishNotification) { take(mock::published); take(mock::services); }
         }
         for (auto *s : existing) { n->invoke([&] { h(target, nullptr, s, n); }); s->release(); }
         return n;
+    }
+};
+namespace StandardUSB { struct ConfigurationDescriptor { uint8_t head[7]; uint8_t bmAttributes; uint8_t bMaxPower; }; }
+class IOUSBHostDevice : public IOService {
+public:
+    StandardUSB::ConfigurationDescriptor config {{}, 0xA0, 50}; bool hasConfig = true;
+    std::function<IOReturn()> onReset; std::atomic<int> resets {0};
+    const StandardUSB::ConfigurationDescriptor *getConfigurationDescriptor(uint8_t index) { mock::noLocks("descriptor read with a driver lock held"); return hasConfig && index == 0 ? &config : nullptr; }
+    IOReturn reset() {
+        mock::noLocks("reset with a driver lock held");
+        if (mock::inHandler) mock::error("reset from a notification handler");
+        resets++; mock::yield();
+        return onReset ? onReset() : kIOReturnNotResponding;
     }
 };
 class OSOrderedSet : public OSObject {

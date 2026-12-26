@@ -34,8 +34,19 @@
 //       new one at once, and that one finds the controller. At most once between
 //       two sleeps, so this can never become a loop.
 //
-//  Nothing is polled or patched, no other driver is touched, and the USB device is
-//  never opened: only registry properties and the open state are read.
+//  The third problem: a Bluetooth mouse can't end the first sleep after a boot. That
+//  happens when macOS detected the controller before its firmware was loaded, and not
+//  when the firmware was already running. A detection happens on every wake, so later
+//  sleeps are fine.
+//
+//    7. Off unless -ibtreenum is set: if the drivers of the controller took
+//       kFreshLoadMs or longer to start, the firmware was loaded just now. The device
+//       is then reset once, which makes macOS detect it again. At most once per boot,
+//       whether it works or not. The wait of step 1 begins before that, so bluetoothd
+//       keeps waiting until the controller is back.
+//
+//  Nothing is polled or patched, and no other driver is touched. Without -ibtreenum
+//  the USB device is only looked at: registry properties and the open state.
 //
 //  Locking
 //    - The notification handlers run in the thread that terminates or matches
@@ -53,11 +64,16 @@
 //      notification handlers, to terminate the interface.
 //    - Step 6 only posts a signal. It doesn't wait for the process to quit.
 //    - An armed or running timer owns a reference to this object, so nothing ever
-//      has to wait for the timer.
+//      has to wait for the timer. The same holds for the reset thread.
+//    - Step 7 resets the device in a thread of its own, with no lock held and outside
+//      every notification handler. IOUSBHostDevice::reset() may block, and must not be
+//      called from the port's work loop. The time limit of the wait runs in another
+//      thread, so it also holds if reset() should never return.
 //
 //  Boot-args:
 //    -ibtwakeoff     do nothing at all (safety switch)
 //    -ibtwakenokill  never restart bluetoothd (no steps 5 and 6)
+//    -ibtreenum      detect the controller again after a fresh firmware load (step 7)
 //
 //  Results are published on this driver's own node in ioreg.
 //
@@ -69,6 +85,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/usb/IOUSBHostDevice.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSOrderedSet.h>
@@ -82,12 +100,16 @@
 #define super IOService
 OSDefineMetaClassAndStructors(IntelBTWakeFix, IOService)
 
-static const char *const kVersion = "0.2.0";
+static const char *const kVersion = "0.3.0";
 
 static constexpr uint32_t kMaxWaitSeconds      = 5;
 static constexpr uint32_t kVendorIntel         = 0x8087;
 static constexpr uint32_t kClassWireless       = 0xE0;  // USB device class: wireless controller
 static constexpr uint64_t kMinSleepNs          = 500000000ULL;  // a sleep, not clock jitter
+
+// Measured with an AX210: 1247 ms with a firmware load, 12 to 56 ms without.
+static constexpr uint32_t kFreshLoadMs         = 500;
+static constexpr uint8_t  kRemoteWakeBit       = 0x20;  // bmAttributes, USB 2.0 table 9-10
 
 static const char *const kDaemon = "bluetoothd";
 
@@ -108,6 +130,26 @@ static bool isIntelBluetooth(IOService *service)
 {
     return service && numberIs(service, "idVendor", kVendorIntel) &&
            numberIs(service, "bDeviceClass", kClassWireless);
+}
+
+static bool isTrue(IOService *service, const char *key)
+{
+    OSObject *object = service->copyProperty(key);
+    OSBoolean *flag = OSDynamicCast(OSBoolean, object);
+    bool yes = flag && flag->getValue();
+    OSSafeReleaseNULL(object);
+    return yes;
+}
+
+// Whether the device said, when it was detected, that it can wake the computer:
+// 1 yes, 0 no, -1 unknown.
+static int remoteWakeBit(IOService *service)
+{
+    IOUSBHostDevice *device = OSDynamicCast(IOUSBHostDevice, service);
+    const StandardUSB::ConfigurationDescriptor *config = device ? device->getConfigurationDescriptor(0) : nullptr;
+    if (!config)
+        return -1;
+    return (config->bmAttributes & kRemoteWakeBit) ? 1 : 0;
 }
 
 static uint32_t elapsedMs(uint64_t from, uint64_t to)
@@ -193,6 +235,13 @@ bool IntelBTWakeFix::start(IOService *provider)
     stats.lastResult = "none yet";
     stats.lastRestart = "none yet";
     restartAllowed = !PE_parse_boot_argn("-ibtwakenokill", &value, sizeof(value));
+    stats.reenum = "off (-ibtreenum is not set)";
+    stats.wakeBefore = stats.wakeAfter = -1;
+    if (PE_parse_boot_argn("-ibtreenum", &value, sizeof(value))) {
+        resetCall = thread_call_allocate(resetFired, this);
+        resetAllowed = resetCall != nullptr;
+        stats.reenum = resetAllowed ? "waiting for a controller" : "off (out of memory)";
+    }
     stateLock = IOLockAlloc();
     publishLock = IOLockAlloc();
     timer = thread_call_allocate(timerFired, this);
@@ -204,6 +253,13 @@ bool IntelBTWakeFix::start(IOService *provider)
         powerNotifier = registerPrioritySleepWakeInterest(powerChange, this);
         OSDictionary *matching = serviceMatching("IOUSBHostDevice");
         if (matching) {
+            // Only measures the load time, so the kext does without it if it has to.
+            // It reports devices that already exist first. Those have been loading for
+            // longer than what is measured from here on.
+            seenNotifier = addMatchingNotification(gIOFirstPublishNotification, matching, deviceSeen, this);
+            IOLockLock(stateLock);
+            watching = true;
+            IOLockUnlock(stateLock);
             backNotifier = addMatchingNotification(gIOMatchedNotification, matching, deviceBack, this);
             if (backNotifier)
                 goneNotifier = addMatchingNotification(gIOTerminatedNotification, matching, deviceGone, this);
@@ -234,13 +290,17 @@ void IntelBTWakeFix::stop(IOService *provider)
     super::stop(provider);
 }
 
-// Only reached once no reference is left, so no timer is armed or running (or this
-// is its very last step) and no notification handler can run.
+// Only reached once no reference is left, so no timer or reset is pending or running
+// (or this is its very last step) and no notification handler can run.
 void IntelBTWakeFix::free()
 {
     if (timer) {
         thread_call_free(timer);
         timer = nullptr;
+    }
+    if (resetCall) {
+        thread_call_free(resetCall);
+        resetCall = nullptr;
     }
     if (publishLock) {
         IOLockFree(publishLock);
@@ -264,6 +324,10 @@ void IntelBTWakeFix::stopAccepting()
 
 void IntelBTWakeFix::removeNotifiers()
 {
+    if (seenNotifier) {
+        seenNotifier->remove();
+        seenNotifier = nullptr;
+    }
     if (goneNotifier) {
         goneNotifier->remove();
         goneNotifier = nullptr;
@@ -282,6 +346,21 @@ void IntelBTWakeFix::removeNotifiers()
 // Events
 // ---------------------------------------------------------------------------
 
+// A USB device appeared. Its drivers haven't started yet.
+bool IntelBTWakeFix::deviceSeen(void *target, void *, IOService *service, IONotifier *)
+{
+    if (isIntelBluetooth(service)) {
+        IntelBTWakeFix *self = static_cast<IntelBTWakeFix *>(target);
+        uint64_t id = service->getRegistryEntryID();
+        IOLockLock(self->stateLock);
+        self->seenId = id;
+        self->seenAt = mach_absolute_time();
+        self->seenNew = self->watching;
+        IOLockUnlock(self->stateLock);
+    }
+    return true;
+}
+
 bool IntelBTWakeFix::deviceGone(void *target, void *, IOService *service, IONotifier *)
 {
     if (isIntelBluetooth(service)) {
@@ -299,6 +378,9 @@ bool IntelBTWakeFix::deviceBack(void *target, void *, IOService *service, IONoti
         IntelBTWakeFix *self = static_cast<IntelBTWakeFix *>(target);
         self->endWait(kDeviceBack);
         self->restartStuckUser();
+        // May begin a new wait. IOKit still counts the device itself as busy here, so
+        // there is no quiet moment in between.
+        self->deviceReady(service);
     }
     return true;
 }
@@ -319,6 +401,13 @@ void IntelBTWakeFix::timerFired(thread_call_param_t param, thread_call_param_t)
     IntelBTWakeFix *self = static_cast<IntelBTWakeFix *>(param);
     self->endWait(kTimeout);
     self->release();    // the timer's reference, possibly the last one
+}
+
+void IntelBTWakeFix::resetFired(thread_call_param_t param, thread_call_param_t)
+{
+    IntelBTWakeFix *self = static_cast<IntelBTWakeFix *>(param);
+    self->resetDevice();
+    self->release();    // the reset thread's reference, possibly the last one
 }
 
 // ---------------------------------------------------------------------------
@@ -397,6 +486,10 @@ void IntelBTWakeFix::endWait(EndReason reason)
             stats.cancelled++;
             stats.lastResult = "ended by stop";
             break;
+        case kNoReset:
+            stats.cancelled++;
+            stats.lastResult = "ended, no reset";
+            break;
     }
     bool timerCancelled = thread_call_cancel(timer);
     IOLockUnlock(stateLock);
@@ -429,6 +522,7 @@ void IntelBTWakeFix::restartStuckUser()
     IOLockLock(stateLock);
     bool check = dropped;
     int pid = userPid;
+    bool ownReset = resetRunning;   // happens once per boot at most
     dropped = false;
     userPid = 0;                    // whatever is decided, it is decided once
     IOLockUnlock(stateLock);
@@ -454,7 +548,7 @@ void IntelBTWakeFix::restartStuckUser()
             uint64_t asleep = totalSleepNs();
             IOLockLock(stateLock);
             bool sleptSince = asleep >= restartSleepNs + kMinSleepNs;
-            bool restart = accepting && sleptSince;
+            bool restart = accepting && (sleptSince || ownReset);
             if (restart) {
                 restartSleepNs = asleep;
                 stats.restarts++;
@@ -472,6 +566,122 @@ void IntelBTWakeFix::restartStuckUser()
     stats.lastRestart = decision;
     IOLockUnlock(stateLock);
     publish();
+}
+
+// ---------------------------------------------------------------------------
+// A controller that was detected before its firmware was loaded
+// ---------------------------------------------------------------------------
+
+// The drivers of a controller have started, and its firmware is loaded.
+void IntelBTWakeFix::deviceReady(IOService *device)
+{
+    uint64_t id = device->getRegistryEntryID();
+    int wakeBit = resetAllowed ? remoteWakeBit(device) : -1;
+    bool loaded = resetAllowed && isTrue(device, "FirmwareLoaded");
+
+    IOLockLock(stateLock);
+    // Used up, because IOKit can report the same device as matched again later.
+    uint32_t ms = seenId == id ? elapsedMs(seenAt, mach_absolute_time()) : 0;
+    // For a device older than this driver that is a lower limit: enough to call it a
+    // fresh load, but not to call it anything else.
+    bool known = seenId == id && (seenNew || ms >= kFreshLoadMs);
+    stats.loadKnown = known;
+    stats.loadMs = known ? ms : 0;
+    seenId = 0;
+
+    bool reset = false;
+    if (resetRunning) {
+        resetRunning = false;
+        stats.backAfterReset = true;
+        stats.loadAfterMs = stats.loadMs;
+        stats.wakeAfter = wakeBit;
+    } else if (resetAllowed && !resetUsed) {
+        if (!known) {
+            stats.reenum = "skipped: load time unknown";
+        } else if (stats.loadMs < kFreshLoadMs) {
+            stats.reenum = "not needed: firmware was already running";
+        } else if (!loaded) {
+            stats.reenum = "skipped: firmware did not load";
+        } else if (!accepting) {
+            stats.reenum = "skipped: shutting down";
+        } else {
+            reset = true;
+            resetUsed = true;       // for good, whatever comes of it
+            device->retain();
+            resetTarget = device;
+            stats.reenum = "started";
+            stats.loadBeforeMs = stats.loadMs;
+            stats.wakeBefore = wakeBit;
+        }
+    }
+    IOLockUnlock(stateLock);
+
+    if (reset) {
+        beginWait();
+        retain();
+        if (thread_call_enter(resetCall))
+            release();              // can't happen: it is entered once per boot
+    }
+    publish();
+}
+
+// In a thread of its own.
+void IntelBTWakeFix::resetDevice()
+{
+    IOLockLock(stateLock);
+    IOService *device = resetTarget;
+    resetTarget = nullptr;
+    bool run = accepting;
+    IOLockUnlock(stateLock);
+    if (!device)
+        return;
+
+    IOReturn result = kIOReturnAborted;
+    bool opened = false;
+    const char *outcome;
+    IOUSBHostDevice *usb = OSDynamicCast(IOUSBHostDevice, device);
+    if (!run) {
+        outcome = "skipped: shutting down";
+    } else if (!usb) {
+        outcome = "skipped: not a USB device";
+    } else if (device->isInactive()) {
+        outcome = "skipped: controller is gone";
+    } else if (daemonUsing(device)) {
+        outcome = "skipped: bluetoothd already uses the controller";
+    } else {
+        // Before the call, because the controller can be back before it returns.
+        IOLockLock(stateLock);
+        resetRunning = true;
+        IOLockUnlock(stateLock);
+
+        result = usb->reset();
+        if (result == kIOReturnNotOpen && usb->open(this)) {
+            opened = true;
+            result = usb->reset();
+            // The old device can't go away while somebody has it open.
+            if (usb->isOpen(this))
+                usb->close(this);
+        }
+        outcome = result == kIOReturnSuccess ? "done" : "failed";
+    }
+
+    bool done = result == kIOReturnSuccess;
+    IOLockLock(stateLock);
+    if (done)
+        stats.reenums++;
+    else
+        resetRunning = false;
+    stats.reenum = outcome;
+    stats.resetResult = result;
+    stats.resetOpened = opened;
+    IOLockUnlock(stateLock);
+
+    // Nothing is going to disappear: let bluetoothd go on. If the device went away all
+    // the same, its return or the time limit ends the wait.
+    if (!done && !device->isInactive())
+        endWait(kNoReset);
+    publish();
+    device->release();
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +721,25 @@ void IntelBTWakeFix::publish()
     setProperty("LastResult", s.lastResult);
     setProperty("Restarts", s.restarts, 32);
     setProperty("LastRestartCheck", s.lastRestart);
+
+    static const char *const kBit[] = {"unknown", "no", "yes"};
+    if (s.loadKnown)
+        setProperty("LoadMs", s.loadMs, 32);
+    else
+        setProperty("LoadMs", "unknown");
+    setProperty("Reenum", s.reenum);
+    if (s.wakeBefore >= 0 || s.loadBeforeMs) {
+        char result[16];
+        snprintf(result, sizeof(result), "0x%08x", static_cast<uint32_t>(s.resetResult));
+        setProperty("ReenumCount", s.reenums, 32);
+        setProperty("ReenumResult", result);
+        setProperty("ReenumOpenedDevice", s.resetOpened ? "yes" : "no");
+        setProperty("ReenumControllerBack", s.backAfterReset ? "yes" : "no");
+        setProperty("ReenumLoadMsBefore", s.loadBeforeMs, 32);
+        setProperty("ReenumLoadMsAfter", s.loadAfterMs, 32);
+        setProperty("ReenumRemoteWakeBefore", kBit[s.wakeBefore + 1]);
+        setProperty("ReenumRemoteWakeAfter", kBit[s.wakeAfter + 1]);
+    }
 
     IOLockUnlock(publishLock);
 }
