@@ -133,18 +133,21 @@ Huawei MateBook 16 (Ryzen 7 5800H, SMBIOS MacBookPro16,2), Intel AX210 (`8087:00
 
 The times are from the moment the controller disappears until Bluetooth is on. A mouse needs another second or two to reconnect. The longest wait was 0.39 s, so the 5 s limit was never reached.
 
-**First sleep after a boot:** without the reset, the mouse ended none of the first sleeps on normal boots. With it (version 0.3.1, two boots), the controller sent a wake signal in the first sleep both times. One of those wakes was the mouse being moved, the other one is described below.
+**First sleep after a boot:** without the reset, the mouse ended none of the first sleeps on normal boots. With it, the controller sent a wake signal in the first sleep on all three boots we tested:
+
+- **Version 0.4.0, one boot:** the reset worked on the first try, and moving the mouse ended the first sleep.
+- **Version 0.3.1, two boots:** the reset only worked on the second try. Moving the mouse ended one of the first sleeps. The other one ended without anybody touching anything, as described below.
 
 ## Known issues
 
 **Bluetooth devices can wake the laptop without being touched.** The controller also sends its wake signal in these two cases:
 
-- **A device drops its connection during sleep.** For example, a mouse switches itself off after a while without use (about 30 minutes in our test), or headphones are switched to a phone.
+- **A device drops its connection during sleep.** For example, a mouse switches itself off after a while without use (about 30 minutes in our test), or headphones are switched to a phone. Headphones can also wake the laptop within seconds of going to sleep, when macOS disconnects them at that moment.
 - **A mouse asks for different connection settings.** Some do that 5, 35 and 65 seconds after they connect, and macOS refuses. If the laptop is already asleep by then, the request wakes it. Waiting a good minute after a boot, a wake or a reconnect before you put the laptop to sleep avoids this case, but not the first one.
 
 This comes from the controller and the devices, not from this kext. But because the kext makes wake signals work from the first sleep on, that sleep is affected too.
 
-On the test laptop, such a wake left the display off, and in one test the laptop went back to sleep by itself after 45 seconds. A tool that turns the display on after every wake does so here too.
+On the test laptop, macOS left the display off after such a wake, and in two tests the laptop went back to sleep by itself after about 45 seconds. That is up to macOS and not something this kext does, so it may be different on your machine. A tool that turns the display on after every wake does so here too.
 
 If it bothers you, turn Bluetooth off for sleep, by hand or with [Bluesnooze](https://github.com/odlp/bluesnooze). A Bluetooth mouse then can't wake the laptop at all. The power button, the lid and other wake sources aren't affected.
 
